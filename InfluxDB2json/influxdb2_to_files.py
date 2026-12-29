@@ -4,10 +4,14 @@ import datetime
 import json
 import logging
 import pathlib
+import time
+from http.client import IncompleteRead
 
 import influxdb_client
 import isodate
 import pandas as pd
+from urllib3.exceptions import ProtocolError
+from urllib3.exceptions import TimeoutError as HTTPTimeoutError
 
 from fvhdms.influx import add_influxdb_arguments, get_influxdb_client
 from fvhdms.utils.args import (
@@ -134,6 +138,19 @@ def tidy_up_df(args: argparse.Namespace, df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _query_data_frame(influx_client, query):
+    """Retry a read, including failures while consuming the streamed CSV response."""
+    for delay in (1, 2, None):
+        try:
+            return influx_client.query_api().query_data_frame(query)
+        except (HTTPTimeoutError, ProtocolError, ConnectionResetError, TimeoutError, IncompleteRead, IndexError) as exc:
+            # A truncated row can surface as IndexError in the Flux CSV parser.
+            if delay is None:
+                raise
+            logging.warning("InfluxDB read failed (%s), retrying in %ds", type(exc).__name__, delay)
+            time.sleep(delay)
+
+
 def get_latest_data(args: argparse.Namespace, influx_client: influxdb_client.InfluxDBClient, device_ids: list) -> list:
     """
     Get the latest measurement record for all given device ids.
@@ -155,7 +172,7 @@ def get_latest_data(args: argparse.Namespace, influx_client: influxdb_client.Inf
       |> pivot(rowKey:["_time"], columnKey: ["_field"], valueColumn: "_value")
     """
 
-    df = influx_client.query_api().query_data_frame(data_query)
+    df = _query_data_frame(influx_client, data_query)
     df = tidy_up_df(args, df)
     df = df.round(args.rounding)  # round values
     df = df.tz_convert(tz=args.timezone)  # convert to local time
@@ -174,23 +191,32 @@ def get_all_data(
     """
     Get all measurement records for all given device ids.
     """
-    # Old r4c start: 2023-06-06T09:00:00Z
     ids = "|".join(device_ids)
     fields = "|".join(args.fields + [args.groupby])
-    # TODO: add start time as argument
-    data_query = f"""
-      from(bucket: "{args.influxdb_bucket}")
-      |> range(start:{args.start_time.isoformat()}, stop:{args.end_time.isoformat()})
-      |> filter(fn: (r) => r["_measurement"] == "{args.measurement}")
-      |> filter(fn: (r) => r["dev-id"] =~ /({ids})/)
-      |> filter(fn: (r) => r["_field"] =~ /({fields})/)
-      |> drop(columns: ["_start", "_stop", "_result", "_measurement"])
-      |> pivot(rowKey:["_time"], columnKey: ["_field"], valueColumn: "_value")
-      |> sort(columns: ["_time"])
-    """
-    logging.debug(data_query)
-    df = influx_client.query_api().query_data_frame(data_query)
-    df = tidy_up_df(args, df)
+    frames = []
+    start = args.start_time
+    while start < args.end_time:
+        # Flux excludes stop, so adjacent windows share a boundary but no rows.
+        stop = min(start + datetime.timedelta(days=30), args.end_time)
+        data_query = f"""
+          from(bucket: "{args.influxdb_bucket}")
+          |> range(start:{start.isoformat()}, stop:{stop.isoformat()})
+          |> filter(fn: (r) => r["_measurement"] == "{args.measurement}")
+          |> filter(fn: (r) => r["dev-id"] =~ /({ids})/)
+          |> filter(fn: (r) => r["_field"] =~ /({fields})/)
+          |> drop(columns: ["_start", "_stop", "_result", "_measurement"])
+          |> pivot(rowKey:["_time"], columnKey: ["_field"], valueColumn: "_value")
+          |> sort(columns: ["_time"])
+        """
+        logging.debug(data_query)
+        result = _query_data_frame(influx_client, data_query)
+        tables = result if isinstance(result, list) else [result]
+        frames.extend(table for table in tables if not table.empty)
+        start = stop
+
+    if not frames:
+        raise ValueError("No measurement records returned for the requested period")
+    df = tidy_up_df(args, frames)
     df = df.sort_index()  # sort by time index, flux sort doesn't seem to work
     # df = df.tz_convert(tz=args.timezone)  # convert to local time, but we use UTC for now
     logging.debug(df)

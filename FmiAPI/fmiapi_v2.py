@@ -3,10 +3,15 @@ from __future__ import annotations
 import argparse
 import datetime
 import logging
+import time
 
 import httpx
 import pandas as pd
+import requests
 import xmltodict
+from fmiopendata.multipoint import MultiPoint
+from fmiopendata.wfs import download_stored_query
+
 from fmi_utils import (
     add_influxdb_arguments,
     add_time_arguments,
@@ -16,8 +21,6 @@ from fmi_utils import (
     save_dataframe,
     save_to_influxdb,
 )
-from fmiopendata.multipoint import MultiPoint
-from fmiopendata.wfs import download_stored_query
 
 
 def get_args() -> argparse.Namespace:
@@ -197,8 +200,16 @@ def get_data(args: argparse.Namespace):
         arg_list[-2] = "starttime={}".format(start_time.strftime("%Y-%m-%dT%H:%M:%SZ"))
         arg_list[-1] = "endtime={}".format(end_time_args.strftime("%Y-%m-%dT%H:%M:%SZ"))
         logging.info(f"Getting data from {start_time.isoformat()} to {end_time_args.isoformat()}")
-        # Use a copy of arg_list to avoid download_and_parse() modifying the original list
-        response = download_stored_query(args.stored_query_id, args=arg_list.copy())
+        for delay in (1, 2, None):
+            try:
+                # download_and_parse() can modify its arguments, even on a failed attempt.
+                response = download_stored_query(args.stored_query_id, args=arg_list.copy())
+                break
+            except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as exc:
+                if delay is None:
+                    raise
+                logging.warning("FMI download failed (%s), retrying in %ds", type(exc).__name__, delay)
+                time.sleep(delay)
         df = extract_station_data(response)
         dfs.append(df)
         start_time = end_time_loop
